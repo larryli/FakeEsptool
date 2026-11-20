@@ -489,6 +489,214 @@ static void test_sequential_commands(void)
 }
 
 /* ========================================================================
+ * Stub upload / OHAI decision tests
+ * ======================================================================== */
+
+static bool resp_has_ohai(void)
+{
+    const unsigned char *r = stub_get_resp();
+    int n = stub_get_resp_len();
+    for (int i = 0; i + 4 <= n; i++) {
+        if (r[i] == 'O' && r[i + 1] == 'H' && r[i + 2] == 'A' && r[i + 3] == 'I') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Drive the context through SYNC + READ_REG into READY state. */
+static void enter_ready(fesp_ctx_t *ctx)
+{
+    feed_request(ctx, FESP_CMD_SYNC, 0x08000000, NULL, 0);
+    uint32_t detect_addr = 0x40001000;
+    feed_request(ctx, FESP_CMD_READ_REG, 0,
+                 (const uint8_t *)&detect_addr, 4);
+}
+
+/* Feed one MEM_DATA block. data_len header = payload_len. */
+static void feed_mem_data(fesp_ctx_t *ctx, uint32_t seq, const uint8_t *payload,
+                          uint32_t payload_len)
+{
+    uint8_t buf[512];
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf + 0, &payload_len, 4);
+    memcpy(buf + 4, &seq, 4);
+    memcpy(buf + 16, payload, payload_len);
+
+    uint32_t checksum = fesp_calc_checksum(payload, (int)payload_len);
+    feed_request(ctx, FESP_CMD_MEM_DATA, checksum, buf, 16 + payload_len);
+}
+
+static void feed_mem_begin(fesp_ctx_t *ctx, uint32_t total, uint32_t offset)
+{
+    uint8_t param[16];
+    uint32_t blocks = 1;
+    uint32_t bsize = 0x1800;
+    memcpy(param + 0, &total, 4);
+    memcpy(param + 4, &blocks, 4);
+    memcpy(param + 8, &bsize, 4);
+    memcpy(param + 12, &offset, 4);
+    feed_request(ctx, FESP_CMD_MEM_BEGIN, 0, param, 16);
+}
+
+static void feed_mem_end(fesp_ctx_t *ctx, uint32_t option, uint32_t entry)
+{
+    uint8_t param[8];
+    memcpy(param + 0, &option, 4);
+    memcpy(param + 4, &entry, 4);
+    feed_request(ctx, FESP_CMD_MEM_END, 0, param, 8);
+}
+
+static void test_stub_ohai_valid_upload(void)
+{
+    printf("\nTest: Valid stub upload produces OHAI\n");
+
+    fesp_chip_ctx_t chip;
+    fesp_flash_ctx_t flash;
+    fesp_ctx_t ctx;
+    fesp_chip_init(&chip, FESP_CHIP_ESP32C3);
+    fesp_flash_init(&flash, 4096);
+    fesp_init(&ctx, &chip, &flash);
+    enter_ready(&ctx);
+    stub_reset();
+
+    const uint32_t iram = 0x4037C000u;
+    uint8_t payload[32];
+    memset(payload, 0xAA, sizeof(payload));
+
+    feed_mem_begin(&ctx, sizeof(payload), iram);
+    stub_reset();
+    feed_mem_data(&ctx, 0, payload, sizeof(payload));
+    stub_reset();
+    feed_mem_end(&ctx, 0, iram);
+
+    TEST_ASSERT(resp_has_ohai(), "Complete IRAM upload + valid entry sends OHAI");
+    TEST_ASSERT(ctx.stub_mode, "Valid stub upload enters stub mode");
+
+    fesp_close(&ctx);
+    fesp_flash_close(&flash);
+    fesp_chip_close(&chip);
+}
+
+static void test_stub_ohai_random_data(void)
+{
+    printf("\nTest: Random stub upload does not produce OHAI\n");
+
+    fesp_chip_ctx_t chip;
+    fesp_flash_ctx_t flash;
+    fesp_ctx_t ctx;
+    fesp_chip_init(&chip, FESP_CHIP_ESP32C3);
+    fesp_flash_init(&flash, 4096);
+    fesp_init(&ctx, &chip, &flash);
+    enter_ready(&ctx);
+    stub_reset();
+
+    /* No MEM_BEGIN / MEM_DATA at all: just a MEM_END with a plausible entry. */
+    feed_mem_end(&ctx, 0, 0x4037C000u);
+
+    TEST_ASSERT(!resp_has_ohai(), "MEM_END without any upload sends no OHAI");
+    TEST_ASSERT(!ctx.stub_mode, "Random MEM_END does not enter stub mode");
+
+    fesp_close(&ctx);
+    fesp_flash_close(&flash);
+    fesp_chip_close(&chip);
+}
+
+static void test_stub_ohai_invalid_entry(void)
+{
+    printf("\nTest: Entry outside IRAM does not produce OHAI\n");
+
+    fesp_chip_ctx_t chip;
+    fesp_flash_ctx_t flash;
+    fesp_ctx_t ctx;
+    fesp_chip_init(&chip, FESP_CHIP_ESP32C3);
+    fesp_flash_init(&flash, 4096);
+    fesp_init(&ctx, &chip, &flash);
+    enter_ready(&ctx);
+    stub_reset();
+
+    const uint32_t iram = 0x4037C000u;
+    uint8_t payload[16];
+    memset(payload, 0x55, sizeof(payload));
+
+    feed_mem_begin(&ctx, sizeof(payload), iram);
+    feed_mem_data(&ctx, 0, payload, sizeof(payload));
+    stub_reset();
+
+    /* 0x40000000 is outside ESP32-C3 IRAM range. */
+    feed_mem_end(&ctx, 0, 0x40000000u);
+
+    TEST_ASSERT(!resp_has_ohai(), "Uploaded data with non-IRAM entry sends no OHAI");
+    TEST_ASSERT(!ctx.stub_mode, "Non-IRAM entry does not enter stub mode");
+
+    fesp_close(&ctx);
+    fesp_flash_close(&flash);
+    fesp_chip_close(&chip);
+}
+
+static void test_stub_ohai_incomplete_upload(void)
+{
+    printf("\nTest: Incomplete upload does not produce OHAI\n");
+
+    fesp_chip_ctx_t chip;
+    fesp_flash_ctx_t flash;
+    fesp_ctx_t ctx;
+    fesp_chip_init(&chip, FESP_CHIP_ESP32C3);
+    fesp_flash_init(&flash, 4096);
+    fesp_init(&ctx, &chip, &flash);
+    enter_ready(&ctx);
+    stub_reset();
+
+    const uint32_t iram = 0x4037C000u;
+    uint8_t payload[16];
+    memset(payload, 0x33, sizeof(payload));
+
+    /* Declare 32 bytes but only send 16. */
+    feed_mem_begin(&ctx, 32, iram);
+    feed_mem_data(&ctx, 0, payload, sizeof(payload));
+    stub_reset();
+
+    feed_mem_end(&ctx, 0, iram);
+
+    TEST_ASSERT(!resp_has_ohai(), "Incomplete upload sends no OHAI");
+    TEST_ASSERT(!ctx.stub_mode, "Incomplete upload does not enter stub mode");
+
+    fesp_close(&ctx);
+    fesp_flash_close(&flash);
+    fesp_chip_close(&chip);
+}
+
+static void test_stub_mem_data_seq_check(void)
+{
+    printf("\nTest: MEM_DATA sequence check\n");
+
+    fesp_chip_ctx_t chip;
+    fesp_flash_ctx_t flash;
+    fesp_ctx_t ctx;
+    fesp_chip_init(&chip, FESP_CHIP_ESP32C3);
+    fesp_flash_init(&flash, 4096);
+    fesp_init(&ctx, &chip, &flash);
+    enter_ready(&ctx);
+    stub_reset();
+
+    uint8_t payload[16];
+    memset(payload, 0x77, sizeof(payload));
+
+    feed_mem_begin(&ctx, sizeof(payload) * 2, 0x4037C000u);
+    stub_reset();
+
+    /* Skip seq 0: sending seq 1 first must be rejected. */
+    feed_mem_data(&ctx, 1, payload, sizeof(payload));
+
+    TEST_ASSERT(stub_get_resp_len() > 0, "Bad-seq MEM_DATA gets a response");
+    TEST_ASSERT(!resp_has_ohai(), "Bad-seq MEM_DATA does not emit OHAI");
+
+    fesp_close(&ctx);
+    fesp_flash_close(&flash);
+    fesp_chip_close(&chip);
+}
+
+/* ========================================================================
  * Main test runner
  * ======================================================================== */
 
@@ -510,6 +718,11 @@ int main(void)
     test_erase_flash();
     test_erase_region();
     test_sequential_commands();
+    test_stub_ohai_valid_upload();
+    test_stub_ohai_random_data();
+    test_stub_ohai_invalid_entry();
+    test_stub_ohai_incomplete_upload();
+    test_stub_mem_data_seq_check();
 
     printf("\n=== Test Results ===\n");
     printf("Passed: %d\n", tests_passed);

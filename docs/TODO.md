@@ -4,6 +4,47 @@
 
 ---
 
+## 已完成 - Stub 上传基础设施与 OHAI 条件判定（2026-11-20）
+
+FakeEsptool 面向的是**特定的几款主控端（esptool 烧录器）及其特定版本 stub**，不是任意 stub；因此目标是精确覆盖已知版本，而非“跟随上游无限演进”。本阶段完成最基础的上传侧保真，并以“乱发 stub 收不到 OHAI”为可验收场景。
+
+**已实现：**
+- `src/fesptool/stub_image.c/.h`：RAM 镜像 + 上传会话状态 + 指纹
+  - 按地址记录 MEM_BEGIN 段（最多 8 段，单段上限 512KB），MEM_DATA 按 `seq` 递增写入、校验长度/溢出
+  - 指纹：FNV-1a 累积（当前仅记录/日志，尚未用于白名单判定）
+  - IRAM 范围表来自 `PROTOCOL.md` M.1（ESP32/ESP32-S2/S3/C2/C3/C6/ESP8266）
+- `src/fesptool/esptool.c`：MEM_* 接线与 OHAI 条件判定
+  - `MEM_DATA` 修正 `seq` 读取偏移（`[data_len][seq][pad][pad][payload]` 中的 +4）
+  - `MEM_END` 读取 8 字节 `[option][entry]`
+  - **OHAI 仅在 entry 落在“已完整上传且位于 IRAM”的段内时发出**；乱发/entry 非法/上传不完整 → 静默（客户端超时），贴近真机“跳转到无效代码”的行为
+- 接入 `CMakeLists.txt` 与 `tests/CMakeLists.txt`
+- `tests/test_esptool.c`：新增 5 个测试（合法上传发 OHAI、乱发不发、entry 非 IRAM 不发、上传不完整不发、seq 校验）
+
+**验收：** MSVC + CMake 全量构建通过；8/8 测试通过（test_esptool 91 项断言全过）。
+
+---
+
+## 下一步 - Stub 协议保真（待事实确认后启动）
+
+**前置：确认事实。** 需要先确认目标主控端实际上传的 stub 版本矩阵：
+- 仓库内 esptool 5.3.0 使用 v2 C stub（`stub_flasher/2/*.json`）；legacy stub 是否仍需支持（esptool v4.x）？
+- esptool-js / web-esptool 上传的 stub 是否与 CLI 5.3.0 一致？
+- 各芯片 stub 的协议行为差异（post_process 时序、READ_FLASH ACK 流控、条件擦除、错误延迟上报）是否在目标版本中真实存在？
+
+**在 A 层（core 手写模拟）继续的选项：**
+1. 指纹白名单：从 `esptool/esptool/targets/stub_flasher/2/*.json` 提取 text 段指纹建表，OHAI 判定增加白名单条件
+2. 补齐版本相关协议行为：SYNC 回 val=0（stub 驻留识别）、RUN_USER_CODE 不回响应、FLASH_DATA 先回 OK 后写、READ_FLASH ACK 流控、错误延迟上报等
+3. 注意：A 层做全套等于用 C 重写 `command_handler.c`，维护成本随版本数增长
+
+**B 层（跑真实 stub 代码，备选，非当前方向）：**
+- `host_stub.md` 方案（MIT 的现代 stub 编译为 DLL + 服务表），仅当目标版本开始频繁变化时才启动
+- 前提风险：`recv_poll` 在 `max_unacked=1` 下忙等 ACK 与单线程公寓模型冲突，需先做 M0/M1 可行性验证
+- 砍掉 legacy GPL stub 引擎（P3），走 core 回退，规避 GPL 合规负担
+
+**临时方案文件：** `check_stub.md` / `host_stub.md` 已评估并完成阶段性目标，已删除。
+
+---
+
 ## 中优先级 - CLI 命令行参数扩展
 
 通过 `WM_COPYDATA` 向已有单例发送指令，新实例发送后立即退出，实现脚本化自动化。

@@ -57,6 +57,7 @@ Thumbs.db
 # esptool code reference
 /esptool/
 /esptool-js/
+/esp-flasher-stub/
 /web-esptool/
 /sigrok-esp32-programmer-decoder/
 

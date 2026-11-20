@@ -9,6 +9,7 @@
 #include "efuse.h"
 #include "flash.h"
 #include "slip.h"
+#include "stub_image.h"
 
 #define FESP_DIR_REQUEST 0x00
 #define FESP_DIR_RESPONSE 0x01
@@ -110,6 +111,7 @@ typedef struct {
     bool flash_encrypted;
     uint8_t *decomp_buf;
     uint32_t decomp_buf_cap;
+    fesp_stub_image_t stub_image;
 } fesp_ctx_t;
 
 void fesp_init(fesp_ctx_t *ctx, fesp_chip_ctx_t *chip, fesp_flash_ctx_t *flash);

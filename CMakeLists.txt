@@ -46,6 +46,7 @@ add_executable(FakeEsptool WIN32
     src/fesptool/efuse.c
     src/fesptool/flash.c
     src/fesptool/esptool.c
+    src/fesptool/stub_image.c
     src/utils/config.c
     src/utils/lang.c
     src/utils/trace.c

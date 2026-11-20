@@ -183,6 +183,7 @@ target_compile_definitions(test_efuse PRIVATE
 add_executable(test_esptool
     test_esptool.c
     ../src/fesptool/esptool.c
+    ../src/fesptool/stub_image.c
     ../src/fesptool/chip.c
     ../src/fesptool/efuse.c
     ../src/fesptool/flash.c

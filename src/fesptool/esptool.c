@@ -324,6 +324,7 @@ void fesp_init(fesp_ctx_t *ctx, fesp_chip_ctx_t *chip, fesp_flash_ctx_t *flash)
     ctx->defl_buf_cap = 0;
     ctx->decomp_buf = NULL;
     ctx->decomp_buf_cap = 0;
+    stub_image_init(&ctx->stub_image);
 }
 
 /*
@@ -342,6 +343,7 @@ void fesp_close(fesp_ctx_t *ctx)
         ctx->decomp_buf = NULL;
         ctx->decomp_buf_cap = 0;
     }
+    stub_image_close(&ctx->stub_image);
 }
 
 /*
@@ -367,6 +369,7 @@ void fesp_reset_state(fesp_ctx_t *ctx)
     ctx->defl_offset = 0;
     ctx->defl_unc_size = 0;
     ctx->flash_encrypted = false;
+    stub_image_reset(&ctx->stub_image);
     fesp_slip_reset(&ctx->slip);
     FESP_HAL_LOGI(TAG, "  Protocol state reset");
 }
@@ -676,10 +679,14 @@ static void handle_mem_begin(fesp_ctx_t *ctx, const fesp_packet_t *pkt)
 
     ctx->state = FESP_STATE_MEM_WRITING;
 
+    bool ok = stub_image_begin(&ctx->stub_image, total, blocks, bsize, offset,
+                               ctx->chip->type);
+
     /* Stub mode: 2-byte status; ROM mode: 4-byte status */
     uint8_t status_len = FESP_STATUS_LEN(ctx);
-    fesp_send_response_ex(ctx, FESP_CMD_MEM_BEGIN, ctx->last_read_val, FESP_OK,
-                          status_len, NULL, status_len);
+    fesp_send_response_ex(ctx, FESP_CMD_MEM_BEGIN, ctx->last_read_val,
+                          ok ? FESP_OK : FESP_FAIL, status_len, NULL,
+                          status_len);
 }
 
 /*
@@ -694,30 +701,42 @@ static void handle_mem_begin(fesp_ctx_t *ctx, const fesp_packet_t *pkt)
 static void handle_mem_data(fesp_ctx_t *ctx, const fesp_packet_t *pkt)
 {
     CHECK_PKT_SIZE(pkt, 16);
-    uint32_t seq = read_le32(pkt->data);
+    /* MEM_DATA layout: [data_len:4][seq:4][pad:4][pad:4][payload] */
+    uint32_t data_len = read_le32(pkt->data);
+    uint32_t seq = read_le32(pkt->data + 4);
+    uint32_t payload_len = pkt->size - 16;
 
-    FESP_HAL_LOGI(TAG, "  seq=%lu len=%u", seq, pkt->size);
+    FESP_HAL_LOGI(TAG, "  seq=%lu len=%lu", seq, payload_len);
 
-    /* Verify checksum: payload starts at offset 16 */
-    if (pkt->size > 16) {
-        const uint8_t *payload = &pkt->data[16];
-        int payload_len = pkt->size - 16;
-        uint8_t expected = fesp_calc_checksum(payload, payload_len);
-        uint8_t received = (uint8_t)(pkt->value & 0xFF);
-        if (expected != received) {
-            FESP_HAL_LOGI(TAG,
-                          "  Checksum mismatch: expected=0x%02X "
-                          "received=0x%02X",
-                          expected, received);
-            uint8_t status_len = FESP_STATUS_LEN(ctx);
-            fesp_send_response_ex(ctx, FESP_CMD_MEM_DATA, ctx->last_read_val,
-                                  FESP_FAIL, status_len, NULL, status_len);
-            return;
-        }
+    uint8_t status_len = FESP_STATUS_LEN(ctx);
+
+    if (payload_len == 0 || data_len != payload_len) {
+        FESP_HAL_LOGI(TAG, "  Invalid length: data_len=%lu payload_len=%lu",
+                      data_len, payload_len);
+        fesp_send_response_ex(ctx, FESP_CMD_MEM_DATA, ctx->last_read_val,
+                              FESP_FAIL, status_len, NULL, status_len);
+        return;
     }
 
-    /* Stub mode: 2-byte status; ROM mode: 4-byte status */
-    uint8_t status_len = FESP_STATUS_LEN(ctx);
+    /* Verify checksum over the payload. */
+    const uint8_t *payload = &pkt->data[16];
+    uint8_t expected = fesp_calc_checksum(payload, (int)payload_len);
+    uint8_t received = (uint8_t)(pkt->value & 0xFF);
+    if (expected != received) {
+        FESP_HAL_LOGI(TAG, "  Checksum mismatch: expected=0x%02X received=0x%02X",
+                      expected, received);
+        fesp_send_response_ex(ctx, FESP_CMD_MEM_DATA, ctx->last_read_val,
+                              FESP_FAIL, status_len, NULL, status_len);
+        return;
+    }
+
+    if (!stub_image_data(&ctx->stub_image, seq, payload, payload_len)) {
+        FESP_HAL_LOGI(TAG, "  Rejected: seq/overflow error");
+        fesp_send_response_ex(ctx, FESP_CMD_MEM_DATA, ctx->last_read_val,
+                              FESP_FAIL, status_len, NULL, status_len);
+        return;
+    }
+
     fesp_send_response_ex(ctx, FESP_CMD_MEM_DATA, ctx->last_read_val, FESP_OK,
                           status_len, NULL, status_len);
 }
@@ -733,10 +752,11 @@ static void handle_mem_data(fesp_ctx_t *ctx, const fesp_packet_t *pkt)
  */
 static void handle_mem_end(fesp_ctx_t *ctx, const fesp_packet_t *pkt)
 {
-    CHECK_PKT_SIZE(pkt, 4);
-    uint32_t execute = read_le32(pkt->data);
+    CHECK_PKT_SIZE(pkt, 8);
+    uint32_t option = read_le32(pkt->data);
+    uint32_t entry = read_le32(pkt->data + 4);
 
-    FESP_HAL_LOGI(TAG, "  execute=%lu", execute);
+    FESP_HAL_LOGI(TAG, "  option=%lu entry=0x%08lX", option, entry);
     FESP_HAL_LOGD(TAG, "MEM_END: stub_mode before=%d", ctx->stub_mode);
 
     ctx->state = FESP_STATE_READY;
@@ -746,15 +766,21 @@ static void handle_mem_end(fesp_ctx_t *ctx, const fesp_packet_t *pkt)
     fesp_send_response_ex(ctx, FESP_CMD_MEM_END, ctx->last_read_val, FESP_OK,
                           status_len, NULL, status_len);
 
-    /* Send "OHAI" handshake after MEM_END to indicate stub is ready.
-       Real device sends OHAI regardless of execute flag. */
-    if (!ctx->stub_mode) {
+    /* OHAI is emitted by the executing stub, not by the download protocol.
+       Only announce it when the entry point is a complete upload inside IRAM.
+       A random/incomplete upload stays silent so the client times out, like a
+       real device jumping into invalid code. */
+    if (!ctx->stub_mode &&
+        stub_image_can_ohai(&ctx->stub_image, entry, ctx->chip->type)) {
+        uint32_t fp = stub_image_entry_fingerprint(&ctx->stub_image, entry);
         uint8_t ohai[] = {0xC0, 'O', 'H', 'A', 'I', 0xC0};
         fesp_hal_write(ohai, sizeof(ohai));
         ctx->stub_mode = true;
-        FESP_HAL_LOGI(TAG, "  Stub mode: OHAI sent");
+        FESP_HAL_LOGI(TAG, "  Stub mode: OHAI sent (entry=0x%08lX fp=0x%08lX)",
+                      entry, fp);
     } else {
-        FESP_HAL_LOGD(TAG, "MEM_END: stub_mode already true, skipping OHAI");
+        FESP_HAL_LOGI(TAG, "  OHAI suppressed (stub_mode=%d entry=0x%08lX)",
+                      ctx->stub_mode, entry);
     }
 }
 
