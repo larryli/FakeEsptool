@@ -709,7 +709,7 @@ esptool --port COM10 erase-flash
 
 ### 烧录验证工具
 
-**位置**：`tools/verify_flash.py`
+**位置**：`tools/verify/verify_flash.py`
 
 **功能**：验证 esp-idf 构建产物是否正确烧录到 FakeEsptool 设备文件中。
 
@@ -719,10 +719,10 @@ esptool --port COM10 erase-flash
 
 ```bash
 # WSL 环境
-python3 tools/verify_flash.py <烧录目录> <设备文件>
+python3 tools/verify/verify_flash.py <烧录目录> <设备文件>
 
 # 示例
-python3 tools/verify_flash.py build/my_project my_device.esp
+python3 tools/verify/verify_flash.py build/my_project my_device.esp
 ```
 
 **输入参数**：

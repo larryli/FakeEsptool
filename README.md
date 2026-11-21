@@ -167,9 +167,18 @@ com0com 是 Windows 平台免费的虚拟串口驱动，创建成对的虚拟串
 FakeEsptool/
 ├── src/                        # 源代码（具体请参考开发文档）
 ├── tests/                      # 测试代码（具体请参考开发文档）
-├── tools/                      # 工具
-│   ├── verify_flash.py         # 烧录验证工具（普通 Flash）
-│   ├── verify_encrypted_flash.py # 加密烧录验证工具（AES-XTS 解密后比对）
+├── tools/                      # 工具脚本
+│   ├── gui/                    # GUI 自动化辅助脚本
+│   │   ├── gui_connect_serial.py # 自动连接虚拟串口（COM10）
+│   │   ├── gui_check_status.py   # 读取状态栏连接状态
+│   │   ├── gui_read_log.py       # 读取日志控件内容
+│   │   └── gui_probe.py          # 枚举主窗口控件树（只读探测）
+│   ├── verify/                 # 验证/回归脚本
+│   │   ├── verify_all_chips.py   # 全芯片回归测试（构建 + stub 握手）
+│   │   ├── verify_flash.py       # 烧录验证工具（普通 Flash）
+│   │   ├── verify_encrypted_flash.py # 加密烧录验证工具（AES-XTS 解密后比对）
+│   │   └── verify_toolbar32.ps1  # 工具条位图生成校验
+│   ├── gen_toolbar32.ps1       # 生成 32x32 高 DPI 工具条位图
 │   └── efuse_convert.py        # eFuse 格式转换（QEMU <-> espefuse --virt）
 ├── docs/                       # 文档
 │   ├── REQUIREMENTS.md         # 需求规格

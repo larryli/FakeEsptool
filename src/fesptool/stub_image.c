@@ -18,10 +18,11 @@ typedef struct {
     uint32_t iram_end;
 } fesp_iram_range_t;
 
-/* IRAM ranges from docs/PROTOCOL.md appendix M.1. */
+/* IRAM ranges from docs/PROTOCOL.md appendix M.1.
+ * ESP8266: includes IROM cache (0x40000000-0x40100000) where stub executes */
 static const fesp_iram_range_t s_iram_ranges[] = {
-    {FESP_CHIP_ESP8266, 0x40100000u, 0x40108000u},
-    {FESP_CHIP_ESP32, 0x40080000u, 0x400A0000u},
+    {FESP_CHIP_ESP8266, 0x40000000u, 0x40110000u},
+    {FESP_CHIP_ESP32, 0x40080000u, 0x400BFFFCu},
     {FESP_CHIP_ESP32S2, 0x40020000u, 0x40070000u},
     {FESP_CHIP_ESP32S3, 0x40370000u, 0x403E0000u},
     {FESP_CHIP_ESP32C2, 0x4037C000u, 0x403C0000u},

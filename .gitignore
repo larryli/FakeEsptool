@@ -38,6 +38,10 @@ output/
 *.tmp
 *.bak
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # CMake generated
 CMakeCache.txt
 CMakeFiles/
