@@ -202,7 +202,7 @@ FakeEsptool/
 - [烧录流程指南](docs/WRITE_FLASH_GUIDE.md)
 - [加密烧录指南](docs/ENCRYPT_FLASH_GUIDE.md)
 - [变更记录](CHANGELOG.md)
-- [待办改进项](docs/TODO.md)
+- [待办改进项](TODO.md)
 
 ## 致谢
 
