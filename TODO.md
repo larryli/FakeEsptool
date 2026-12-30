@@ -45,6 +45,75 @@ FakeEsptool 面向的是**特定的几款主控端（esptool 烧录器）及其�
 
 ---
 
+## 调研 - 程序内置 AI 自动化控制接口（方案评估）
+
+**目标**：在 `FakeEsptool.exe` 内部直接提供 AI 可调用的控制接口——新建/打开/保存设备、连接/断开串口、设置芯片与加密/下载状态、导入导出、读取状态与日志、退出；不依赖外部 sidecar、不依赖屏幕坐标，也不改变 esptool SLIP 协议保真。
+
+**口径说明**：这里的“内置”是指**控制能力内置**，由程序自己监听并响应 AI 请求；不是把大模型或 AI 运行时嵌进 EXE，也不是把 AI 逻辑写进 `src/fesptool` 协议引擎。
+
+**规范文档先行**：对外接口契约以 `docs/AI_CONTROL_API.md` 为准；实现须逐项对齐该文档的端点、字段、事件、错误码与 MCP 映射，变更接口前先改文档。
+
+**现状**：已有四类入口，但都不是内置双向接口：
+
+- `src/main.c` 的命令行 `.esp` 路径、`WM_COPYDATA` 单实例转发、`WM_DROPFILES`：只能传文件路径，且弹确认框，无返回值。
+- `src/main.c` 的 `WM_COMMAND` / `IDM_*` 与 `tools/gui/*.py`：靠窗口标题、控件 ID、盲等与焦点，模态框和 DPI 会打断流程，且需要外部脚本驱动。
+- `src/fesptool` 的串口 SLIP 协议：可驱动模拟芯片行为，但不能查询/修改 GUI 设备状态。
+- `.esp` 文件与日志 RichEdit：可离线预置和事后断言，但没有实时结构化状态与错误码。
+
+**候选方案：**
+
+| 方案 | 做法 | 优点 | 代价与风险 | 结论 |
+|------|------|------|------------|------|
+| A. `WM_APP` 命令总线 | 在 `MainWndProc` 增加控制消息，命令投递到 UI 线程执行 | 改动最小、无新依赖、契合单线程 UI 模型 | 仍是 Win32 进程消息，AI 宿主还需本地适配；不适合作为对外主接口 | **保留为内部执行层** |
+| B. 内置回环 HTTP + SSE | EXE 内用 Winsock 监听 `127.0.0.1`，提供 REST 命令与日志事件流 | 程序自带、语言无关、AI 直接调用，易生成 OpenAPI 描述 | 需处理线程模型、JSON、鉴权、端口冲突与双工具链 | **首选对外接口** |
+| C. 内置 Named Pipe + JSON-RPC | EXE 内建命名管道服务，双向帧通信 | Windows 原生、无 TCP 端口、可配置 ACL | AI 客户端需管道支持，通用性不如 HTTP | 备选传输，暂缓 |
+| D. 内置 MCP over HTTP/SSE | 在 B 之上实现 MCP 的 `tools/list` / `tools/call` 与通知 | AI 可自动发现工具，无需为每个客户端写适配 | 本质是 B 的协议层，不是独立通道 | **与 B 合并实现** |
+| E. 嵌入式脚本引擎 | 程序内嵌 Lua/Python，让 AI 生成脚本直接操作状态 | 表达力最强 | 体积、依赖、安全边界、双工具链与调试成本过高；可绕过命令白名单 | 不采纳 |
+| F. 扩展 SLIP 私有命令 | 在 esptool 协议里加私有命令控制 GUI | 复用现有串口链路 | 破坏协议保真，混淆“设备行为”与“上位机控制” | 不采纳 |
+
+**推荐架构：B + D 对外，A 对内。**
+
+```text
+AI Agent
+  │  HTTP / SSE / MCP
+  ▼
+FakeEsptool.exe
+  ├─ 控制服务线程：Winsock 回环监听、JSON 解析、token 校验
+  ├─ 命令分派：PostMessage(WM_APP_CONTROL, ...) → UI 线程
+  ├─ 执行层：src/app_commands.c 复用现有菜单命令实现
+  ├─ 状态层：g_chip / g_flash / g_deviceFile / 日志环形缓冲
+  └─ 事件层：SSE 推送 log / state / serial / error
+```
+
+**分层职责：**
+
+1. **传输层**：服务线程只做网络 I/O，`127.0.0.1` 绑定，随机端口写回配置文件或启动日志；单连接/少连接上限，不暴露局域网。
+2. **协议层**：请求 `{id, action, params}`，响应 `{id, ok, result|error}`，事件 `{seq, type, data}`；在 REST 之外映射一套 MCP `tools/list` / `tools/call`，工具定义直接由命令表生成。
+3. **执行层**：所有命令经 `PostMessage(WM_APP_CONTROL)` 进入 UI 线程，禁止服务线程直接读写 `g_chip` / `g_flash` / `g_deviceFile`；耗时命令先回 `PENDING`，完成后用事件通知。
+4. **状态层**：`get_state` 返回结构化快照（芯片、端口、连接状态、修改标记、加密/下载模式、日志序号），`read_log` 按序号增量返回。
+
+**首批命令：**`get_state`、`new`、`open`、`save`、`connect`、`disconnect`、`set_chip`、`set_xtal_freq`、`set_flash_size`、`set_encryption`、`set_download_mode`、`import_flash`、`export_flash`、`import_efuse`、`export_efuse`、`dump`、`read_log`、`exit`。
+
+**内置实现要点：**
+
+- **JSON**：引入轻量 C JSON 库（如 cJSON，MIT）或自写受限解析器；源码需保持 ASCII，同时加入 `CMakeLists.txt` 与 Pelles C 工程。
+- **Winsock**：服务线程内 `WSAStartup` / `bind` / `listen`；程序退出时先通知服务线程关闭 socket 再退出，避免残留端口占用。
+- **线程模型**：网络线程只 `PostMessage`，不 `SendMessage` 到 UI 线程；避免模态对话框把请求永久挂住，所有调用带 `request_id` 与超时。
+- **自动化模式**：命令执行路径中把错误/确认 MessageBox 改为错误码与 TRACE，确认动作由参数显式给出，例如 `force=1`。
+- **鉴权**：启动时生成随机 token 写入 EXE 同目录配置（含生成端口），仅本机可用；AI 从配置读取 token，不写死在源码或命令行。
+- **失败降级**：端口绑定失败时程序正常工作，仅禁用控制接口并在日志中提示，不影响原有 GUI/串口功能。
+
+**验证：**
+
+- 单测：JSON 协议解析、命令表与参数校验加入 `tests/`（CTest）。
+- 集成：用 `curl` / Python 直接调用回环接口，断言状态查询、导入导出、日志事件。
+- 端到端：沿用 com0com（主站 COM9 ↔ 本程序 COM10）验证 `connect` → esptool 烧录 → `export_flash` → `exit` 全链路。
+- 双工具链：MSVC + CMake 与 Pelles C 均需构建通过，`tests/stubs/hal.c` 保持兼容，`src/fesptool` 协议引擎不动。
+
+**结论**：程序内置方案首选 **B（回环 HTTP + SSE）+ D（MCP 兼容层）**，内部用 **A（WM_APP 命令总线）** 连到 UI 线程；C 仅作备选传输，E/F 不采纳。不再以外部 sidecar 作为主路径。
+
+---
+
 ## 远期规划 - 新芯片支持
 
 支持 esptool 官方新增的 ESP 芯片（部分特性待完善）。
